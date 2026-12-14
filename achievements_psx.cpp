@@ -3,6 +3,7 @@
 #include "achievements_console.h"
 #include "achievements.h"
 #include "ra_ramread.h"
+#include "ra_chain.h"
 #include "user_io.h"
 #include <string.h>
 #include <time.h>
@@ -36,6 +37,12 @@ static uint16_t g_psx_prev_bram_hits   = 0;
 static uint16_t g_psx_prev_bram_misses = 0;
 static uint16_t g_psx_prev_qry_polls   = 0;
 static uint16_t g_psx_prev_qry_serves  = 0;
+// rc_client_do_frame with the CD-sector service armed between triggers, so a
+// multi-ms evaluation does not starve the core's CD requests (ra_eval_yield.cpp).
+static void psx_do_frame(rc_client_t* rc_client) {
+	ra_do_frame_yield(rc_client);
+}
+
 // Snapshot a 16-bit FPGA counter saturating-mod arithmetic: returns frames since prev.
 static uint16_t psx_dbg_delta_u16(uint16_t cur, uint16_t prev) {
 	return (uint16_t)(cur - prev);
@@ -62,6 +69,13 @@ static int      g_psx_changes_since_cleanup = 0;
 // re-enter the activation phase with REAL values, where a reset would only
 // throw away hit counts — hence a flag instead of an unconditional reset.
 static int g_psx_boot_zero = 0;
+
+// Pointer chains walked by the FPGA (ra_chain.h). g_psx_chain = core and
+// config allow it; the table is built once the game's memrefs exist.
+static int      g_psx_chain = 0;
+static int      g_psx_chain_built = 0;
+static uint32_t g_psx_chain_hits = 0;        // bytes served from the walk (milestone)
+static ra_chain_stats_t g_psx_chain_prev;    // stats at the previous milestone
 
 // ---------------------------------------------------------------------------
 // Flat-array RAM mirror (PSX-specific O(1) lookup).
@@ -106,6 +120,13 @@ static inline uint8_t psx_mirror_lookup(uint32_t addr, int *hit)
 	}
 	if (hit) *hit = 0;
 	return 0;
+}
+
+static int psx_flat_lookup_cb(uint32_t addr, uint8_t *val)
+{
+	int hit;
+	*val = psx_mirror_lookup(addr, &hit);
+	return hit;
 }
 
 // Rebuild the monitored flags from the current sorted address list. Called
@@ -216,6 +237,11 @@ static void psx_init(void)
 	g_psx_initial_addr_count   = 0;
 	g_psx_changes_since_cleanup = 0;
 	g_psx_boot_zero = 0;
+	g_psx_chain = 0;
+	g_psx_chain_built = 0;
+	g_psx_chain_hits = 0;
+	memset(&g_psx_chain_prev, 0, sizeof(g_psx_chain_prev));
+	ra_chain_reset();
 	psx_mirror_reset();
 }
 
@@ -239,15 +265,30 @@ static void psx_reset(void)
 	g_psx_initial_addr_count   = 0;
 	g_psx_changes_since_cleanup = 0;
 	g_psx_boot_zero = 0;
+	g_psx_chain = 0;
+	g_psx_chain_built = 0;
+	g_psx_chain_hits = 0;
+	memset(&g_psx_chain_prev, 0, sizeof(g_psx_chain_prev));
+	ra_chain_reset();
 	psx_mirror_reset();
 }
 
 static uint32_t psx_read_memory(void *map, uint32_t address, uint8_t *buffer, uint32_t num_bytes)
 {
 	if (g_psx_state.seladdr) {
+		// Bytes the FPGA chain walk produced for this capture are served from
+		// it (mode on); they never enter the selective list, which then stops
+		// growing with every pointer move.
+		const int chain_on = g_psx_chain && g_psx_state.cache_ready
+			&& ra_chain_mode() == RA_CHAIN_ON;
 		if (g_psx_state.collecting) {
-			for (uint32_t i = 0; i < num_bytes; i++)
-				ra_snes_addrlist_add(address + i);
+			for (uint32_t i = 0; i < num_bytes; i++) {
+				uint8_t v;
+				uint32_t a = address + i;
+				if (a >= PSX_RAM_SIZE) continue;              // outside the map: always 0
+				if (chain_on && ra_chain_lookup(a, &v)) continue;
+				ra_snes_addrlist_add(a);
+			}
 		}
 		if (g_psx_state.cache_ready) {
 			if (achievements_smart_cache_enabled() && g_psx_rtquery) {
@@ -262,10 +303,27 @@ static uint32_t psx_read_memory(void *map, uint32_t address, uint8_t *buffer, ui
 				uint8_t miss_mask = 0;  // bit i set = byte i missed cache
 				for (uint32_t i = 0; i < num_bytes; i++) {
 					int hit;
-					buffer[i] = psx_mirror_lookup(address + i, &hit);
+					uint32_t a = address + i;
+					if (a >= PSX_RAM_SIZE) {
+						// Outside the rcheevos PSX map: the core reads 0 there, no need
+						// for a realtime query to say so.
+						buffer[i] = 0;
+						continue;
+					}
+					if (chain_on && ra_chain_lookup(a, &buffer[i])) {
+						g_psx_chain_hits++;
+						continue;
+					}
+					buffer[i] = psx_mirror_lookup(a, &hit);
 					if (!hit) miss_mask |= (uint8_t)(1u << i);
 				}
-				if (!miss_mask) return num_bytes;
+				if (!miss_mask) {
+					if (g_psx_chain && !chain_on) {
+						for (uint32_t i = 0; i < num_bytes; i++)
+							ra_chain_shadow_compare(address + i, buffer[i]);
+					}
+					return num_bytes;
+				}
 				// At least one miss: rtquery the missing bytes, mark them in the
 				// mirror so subsequent reads in this frame are cache hits, and
 				// schedule them for the next FPGA batch via add_dynamic.
@@ -291,6 +349,11 @@ static uint32_t psx_read_memory(void *map, uint32_t address, uint8_t *buffer, ui
 							}
 							g_psx_changes_since_cleanup++;
 						}
+					}
+					if (g_psx_chain && !chain_on && ok) {
+						for (uint32_t i = 0; i < num_bytes; i++)
+							if (miss_mask & (1u << i))
+								ra_chain_shadow_compare(address + i, buffer[i]);
 					}
 					return num_bytes;
 				}
@@ -345,6 +408,17 @@ static int psx_poll(void *map, void *client, int game_loaded)
 	// ===================================================================
 	if (achievements_smart_cache_enabled() && g_psx_rtquery) {
 
+		// Pointer chains: compile the loaded set's AddAddress chains and hand
+		// the table to the core before the bootstrap collect, so the chain
+		// targets never enter the selective list.
+		if (g_psx_chain && !g_psx_chain_built) {
+			g_psx_chain_built = 1;
+			uint32_t cap = ra_chain_capacity(map);
+			if (ra_chain_build(rc_client, cap ? cap : RA_CHAIN_MAX_NODES, PSX_RAM_SIZE) > 0)
+				ra_chain_publish(map);
+			memset(&g_psx_chain_prev, 0, sizeof(g_psx_chain_prev));
+		}
+
 		if (ra_snes_addrlist_count() == 0 && !g_psx_state.cache_ready) {
 			// Phase 1: Bootstrap — reads return zero during collection.
 			// Re-prime to WAITING first so active triggers (mid-game
@@ -353,7 +427,7 @@ static int psx_poll(void *map, void *client, int game_loaded)
 			g_psx_boot_zero = 1;
 			g_psx_state.collecting = 1;
 			ra_snes_addrlist_begin_collect();
-			rc_client_do_frame(rc_client);
+			psx_do_frame(rc_client);
 			g_psx_state.collecting = 0;
 			int changed = ra_snes_addrlist_end_collect(map);
 			if (changed) {
@@ -379,6 +453,8 @@ static int psx_poll(void *map, void *client, int game_loaded)
 				g_psx_changes_since_cleanup = 0;
 				// First-time mirror fill from the valcache the FPGA just wrote.
 				psx_mirror_sync(map);
+				if (g_psx_chain)
+					ra_chain_ingest(map, ra_snes_addrlist_response_frame(map), psx_flat_lookup_cb);
 				// Discard the zero-primed bootstrap state (delta conditions
 				// would otherwise see 0 -> real transitions and fire).
 				rc_client_reset(rc_client);
@@ -400,6 +476,9 @@ static int psx_poll(void *map, void *client, int game_loaded)
 				// Pull the freshest valcache values into the local flat mirror
 				// so the upcoming rc_client_do_frame reads them via O(1) lookup.
 				psx_mirror_sync(map);
+				// Then this capture's pointer-chain walk (served by address).
+				if (g_psx_chain)
+					ra_chain_ingest(map, resp_frame, psx_flat_lookup_cb);
 
 				if (g_psx_state.game_frames <= 5) {
 					ra_log_write("PSX SmartCache: GameFrame %u (resp_frame=%u, addrs=%d)\n",
@@ -435,11 +514,11 @@ static int psx_poll(void *map, void *client, int game_loaded)
 				{
 					struct timespec t0, t1;
 					clock_gettime(CLOCK_MONOTONIC, &t0);
-					if (core_paused)
-						rc_client_idle(rc_client);
+					if (core_paused || achievements_eval_skip())
+						rc_client_idle(rc_client);   // eval_skip: debug A/B of the evaluation cost
 					// Skip frames whose VALCACHE ordering is unconfirmed (see helper).
 					else if (seladdr_frame_evaluable(map, "PSX"))
-						rc_client_do_frame(rc_client);
+						psx_do_frame(rc_client);
 					clock_gettime(CLOCK_MONOTONIC, &t1);
 					uint64_t dt = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL
 					            + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
@@ -505,12 +584,15 @@ static int psx_poll(void *map, void *client, int game_loaded)
 				? (g_psx_doframe_total_ns / g_psx_doframe_count) / 1000ULL
 				: 0;
 			uint64_t max_us = g_psx_doframe_max_ns / 1000ULL;
-			ra_log_write("POLL(PSX-SC): resp_frame=%u game_frames=%u elapsed=%.1fs ms/cycle=%.1f addrs=%d rtq=%u(m=%u) ARM[flush=%u col=%u chg=%u miss=%u dofrm_avg=%lluus max=%lluus] FPGA[bram_hit=%u bram_miss=%u qry_poll=%u qry_serve=%u]\n",
+			uint32_t y_svc, y_gap, y_max;
+			achievements_eval_yield_stats(&y_svc, &y_gap, &y_max);
+			ra_log_write("POLL(PSX-SC): resp_frame=%u game_frames=%u elapsed=%.1fs ms/cycle=%.1f addrs=%d rtq=%u(m=%u) ARM[flush=%u col=%u chg=%u miss=%u dofrm_avg=%lluus max=%lluus yld=%u gap=%uus svc=%uus] FPGA[bram_hit=%u bram_miss=%u qry_poll=%u qry_serve=%u]\n",
 				g_psx_state.last_resp_frame, g_psx_state.game_frames, elapsed, ms_per_cycle,
 				ra_snes_addrlist_count(),
 				g_psx_rtquery_calls, g_psx_rtquery_miss,
 				g_psx_flush_calls, g_psx_collect_calls, g_psx_list_changes, g_psx_addmiss_total,
 				(unsigned long long)avg_us, (unsigned long long)max_us,
+				y_svc, y_gap, y_max,
 				d_hits, d_miss, d_polls, d_serves);
 			g_psx_rtquery_calls = 0;
 			g_psx_rtquery_miss = 0;
@@ -523,6 +605,32 @@ static int psx_poll(void *map, void *client, int game_loaded)
 			g_psx_doframe_count = 0;
 			if ((g_psx_state.game_frames % 1800) < 300)
 				psx_seladdr_dump_valcache("periodic-sc", map);
+
+			if (g_psx_chain) {
+				const ra_chain_stats_t *cs = ra_chain_stats();
+				const ra_chain_stats_t *pv = &g_psx_chain_prev;
+				uint16_t chain_res = *(const uint16_t *)(base + 0x20 + 4);
+				ra_log_write("CHAIN(PSX): mode=%s nodes=%u derefs=%u fpga_res=%u walk=%uus frames[ok=%u missing=%u bad=%u] hits=%u xchk[ok=%u bad=%u] shadow[ok=%u bad=%u]\n",
+					ra_chain_mode() == RA_CHAIN_ON ? "on" : "shadow",
+					cs->nodes, cs->derefs, chain_res,
+					(unsigned)(cs->walk_cycles / 34),   // clk_1x ~33.87 MHz
+					cs->frames_ok - pv->frames_ok, cs->frames_missing - pv->frames_missing,
+					cs->frames_bad - pv->frames_bad, g_psx_chain_hits,
+					cs->xchk_ok - pv->xchk_ok, cs->xchk_bad - pv->xchk_bad,
+					cs->shadow_ok - pv->shadow_ok, cs->shadow_bad - pv->shadow_bad);
+				g_psx_chain_prev = *cs;
+				g_psx_chain_hits = 0;
+
+				// A subset loaded after the game adds memrefs: recompile the table.
+				if (ra_chain_modified_count(rc_client) != ra_chain_built_modified_count()) {
+					ra_log_write("CHAIN(PSX): memrefs changed (%u -> %u), rebuilding table\n",
+						ra_chain_built_modified_count(), ra_chain_modified_count(rc_client));
+					uint32_t cap = ra_chain_capacity(map);
+					if (ra_chain_build(rc_client, cap ? cap : RA_CHAIN_MAX_NODES, PSX_RAM_SIZE) > 0)
+						ra_chain_publish(map);
+					memset(&g_psx_chain_prev, 0, sizeof(g_psx_chain_prev));
+				}
+			}
 		}
 
 		return 1;
@@ -539,7 +647,7 @@ static int psx_poll(void *map, void *client, int game_loaded)
 		g_psx_boot_zero = 1;
 		g_psx_state.collecting = 1;
 		ra_snes_addrlist_begin_collect();
-		rc_client_do_frame(rc_client);
+		psx_do_frame(rc_client);
 		g_psx_state.collecting = 0;
 		int changed = ra_snes_addrlist_end_collect(map);
 		if (changed) {
@@ -577,7 +685,7 @@ static int psx_poll(void *map, void *client, int game_loaded)
 		g_psx_state.needs_recollect = 0;
 		g_psx_state.collecting = 1;
 		ra_snes_addrlist_begin_collect();
-		rc_client_do_frame(rc_client);
+		psx_do_frame(rc_client);
 		g_psx_state.collecting = 0;
 		int changed = ra_snes_addrlist_end_collect(map);
 		if (changed) {
@@ -621,10 +729,10 @@ static int psx_poll(void *map, void *client, int game_loaded)
 			{
 				struct timespec t0, t1;
 				clock_gettime(CLOCK_MONOTONIC, &t0);
-				if (core_paused)
-					rc_client_idle(rc_client);
+				if (core_paused || achievements_eval_skip())
+					rc_client_idle(rc_client);   // eval_skip: debug A/B of the evaluation cost
 				else
-					rc_client_do_frame(rc_client);
+					psx_do_frame(rc_client);
 				clock_gettime(CLOCK_MONOTONIC, &t1);
 				uint64_t dt = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ULL
 				            + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
@@ -675,11 +783,14 @@ static int psx_poll(void *map, void *client, int game_loaded)
 			? (g_psx_doframe_total_ns / g_psx_doframe_count) / 1000ULL
 			: 0;
 		uint64_t max_us = g_psx_doframe_max_ns / 1000ULL;
-		ra_log_write("POLL(PSX): resp_frame=%u game_frames=%u elapsed=%.1fs ms/cycle=%.1f addrs=%d ARM[col=%u chg=%u dofrm_avg=%lluus max=%lluus] FPGA[bram_hit=%u bram_miss=%u qry_poll=%u qry_serve=%u]\n",
+		uint32_t y_svc, y_gap, y_max;
+		achievements_eval_yield_stats(&y_svc, &y_gap, &y_max);
+		ra_log_write("POLL(PSX): resp_frame=%u game_frames=%u elapsed=%.1fs ms/cycle=%.1f addrs=%d ARM[col=%u chg=%u dofrm_avg=%lluus max=%lluus yld=%u gap=%uus svc=%uus] FPGA[bram_hit=%u bram_miss=%u qry_poll=%u qry_serve=%u]\n",
 			g_psx_state.last_resp_frame, g_psx_state.game_frames, elapsed, ms_per_cycle,
 			ra_snes_addrlist_count(),
 			g_psx_collect_calls, g_psx_list_changes,
 			(unsigned long long)avg_us, (unsigned long long)max_us,
+			y_svc, y_gap, y_max,
 			d_hits, d_miss, d_polls, d_serves);
 		g_psx_collect_calls = 0;
 		g_psx_list_changes = 0;
@@ -757,6 +868,21 @@ static int psx_detect_protocol(void *map)
 	} else {
 		g_psx_rtquery = 0;
 		ra_log_write("PSX: Realtime queries NOT supported (FPGA v1)\n");
+	}
+
+	// Pointer chains: needs the smart cache (the walk feeds its read path)
+	ra_chain_disable(map);
+	int mode = achievements_chain_prefetch();
+	if (ra_chain_supported(map) && mode > RA_CHAIN_OFF && g_psx_rtquery
+	    && achievements_smart_cache_enabled()) {
+		g_psx_chain = 1;
+		ra_chain_set_mode(mode >= RA_CHAIN_ON ? RA_CHAIN_ON : RA_CHAIN_SHADOW);
+		ra_log_write("PSX: Pointer chains supported, mode=%s (FPGA capacity %u nodes)\n",
+			ra_chain_mode() == RA_CHAIN_ON ? "on" : "shadow", ra_chain_capacity(map));
+	} else {
+		g_psx_chain = 0;
+		ra_log_write("PSX: Pointer chains %s\n", ra_chain_supported(map) ?
+			"disabled (chain_prefetch=0, or rtquery/smart cache off)" : "NOT supported (FPGA < v3)");
 	}
 	return 1;
 }

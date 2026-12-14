@@ -31,6 +31,8 @@ RCHEEVOS_DIR = ./lib/rcheevos
 ifneq ($(wildcard $(RCHEEVOS_DIR)/include/rc_client.h),)
   INCLUDE += -I$(RCHEEVOS_DIR)/include -I$(RCHEEVOS_DIR)/src -I$(RCHEEVOS_DIR)/src/rcheevos
   RCHEEVOS_DFLAGS = -DHAS_RCHEEVOS=1
+  # ra_eval_yield.cpp hooks the per-trigger evaluation (no library patch)
+  RCHEEVOS_LFLAGS = -Wl,--wrap=rc_evaluate_trigger -Wl,--wrap=rc_evaluate_lboard
   RCHEEVOS_SRC = \
     $(RCHEEVOS_DIR)/src/rc_client.c \
     $(RCHEEVOS_DIR)/src/rc_compat.c \
@@ -64,6 +66,7 @@ ifneq ($(wildcard $(RCHEEVOS_DIR)/include/rc_client.h),)
   $(info rcheevos library found — building with RetroAchievements support)
 else
   RCHEEVOS_DFLAGS =
+  RCHEEVOS_LFLAGS =
   RCHEEVOS_SRC =
   $(info rcheevos library not found — run lib/rcheevos/setup.sh to enable)
 endif
@@ -94,7 +97,7 @@ DEP	= $(C_SRC:%.c=$(BUILDDIR)/%.c.d) $(CPP_SRC:%.cpp=$(BUILDDIR)/%.cpp.d)
 
 DFLAGS	= $(INCLUDE) $(RCHEEVOS_DFLAGS) -D_7ZIP_ST -DPACKAGE_VERSION=\"1.3.3\" -DHAVE_LROUND -DHAVE_STDINT_H -DHAVE_STDLIB_H -DHAVE_SYS_PARAM_H -DENABLE_64_BIT_WORDS=0 -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE -DVDATE=\"`date +"%y%m%d"`\"
 CFLAGS	= $(DFLAGS) -Wall -Wextra -Wno-strict-aliasing -Wno-stringop-overflow -Wno-stringop-truncation -Wno-format-truncation -Wno-psabi -Wno-restrict -c
-LFLAGS	= -lc -lstdc++ -lm -lrt $(IMLIB2_LIB) -Llib/bluetooth -lbluetooth -lpthread -rdynamic
+LFLAGS	= -lc -lstdc++ -lm -lrt $(IMLIB2_LIB) -Llib/bluetooth -lbluetooth -lpthread -rdynamic $(RCHEEVOS_LFLAGS)
 
 OUTPUT_FILTER = sed -e 's/\(.[a-zA-Z]\+\):\([0-9]\+\):\([0-9]\+\):/\1(\2,\ \3):/g'
 
