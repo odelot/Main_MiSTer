@@ -132,6 +132,13 @@ int achievements_list_switch_set(int dir);
 void ra_frame_processed(uint32_t frame);
 int achievements_stall_recovery_enabled(void);
 int achievements_rtquery_enabled(void);
+int achievements_eval_skip(void);
+int achievements_eval_yield_us(void);   // CD cores: serve CD requests every N us inside rc_client_do_frame (0 = off; retroachievements.cfg: eval_yield_us)
+// ra_eval_yield.cpp: arm/disarm the per-trigger hook around one rc_client_do_frame
+void achievements_eval_yield_begin(uint32_t interval_us);
+void achievements_eval_yield_end(void);
+void achievements_eval_yield_stats(uint32_t *services, uint32_t *max_gap_us, uint32_t *max_svc_us);  // read + clear        // DEBUG: 1 = PSX skips rc_client_do_frame (retroachievements.cfg: eval_skip)
+int achievements_chain_prefetch(void);   // 0 off, 1 shadow, 2 on (retroachievements.cfg: chain_prefetch)
 int achievements_gba_reset_ram(void);   // 1 = clear IWRAM+EWRAM on game load (retroachievements.cfg: gba_reset_ram)
 int achievements_recollect_interval(void);
 int achievements_smart_cache_enabled(void);

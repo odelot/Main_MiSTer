@@ -433,6 +433,9 @@ static int g_justifier_test            = 0;  // 1 = MegaDrive only: cap rtquery 
 static int g_desc_ticker               = 0;  // 1 = scroll the selected achievement's description on a ticker row in the list view (retroachievements.cfg: list_desc_ticker)
 static int g_list_hotkey               = 0;  // 1 = in-game gamepad shortcut (Menu + Y) opens the achievement list (retroachievements.cfg: list_hotkey)
 static int g_popup_pos                 = INFO_ALIGN_LEFT; // popup corner: left (default) / center / right (retroachievements.cfg: popup_position)
+static int g_eval_yield_us            = 1000;  // CD cores: serve CD requests inside rc_client_do_frame at most this often (0 = off; retroachievements.cfg: eval_yield_us)
+static int g_eval_skip                = 0;  // DEBUG (PSX): capture runs, rc_client_do_frame is replaced by rc_client_idle -> nothing can unlock (retroachievements.cfg: eval_skip)
+static int g_chain_prefetch           = 2;  // 0 = off, 1 = shadow (compare only), 2 = on: FPGA resolves AddAddress chains in the capture (retroachievements.cfg: chain_prefetch)
 static int g_psx_blanking_sync         = 1;  // 1 = PSX core dispatches RA DDR3 traffic only during blanking (retroachievements.cfg: psx_blanking_sync)
 static int g_snes_sni_guard            = 1;  // 1 (default) = SNES core starts RA WRAM reads only in a slot clear of CPU WRAM accesses (retroachievements.cfg: snes_sni_guard)
 
@@ -876,6 +879,13 @@ static int ra_load_credentials(void)
 			g_popup_pos = ra_parse_popup_pos(val);
 		} else if (!strcasecmp(key, "psx_blanking_sync")) {
 			g_psx_blanking_sync = atoi(val);
+		} else if (!strcasecmp(key, "eval_yield_us")) {
+			g_eval_yield_us = atoi(val);
+			if (g_eval_yield_us < 0) g_eval_yield_us = 0;
+		} else if (!strcasecmp(key, "eval_skip")) {
+			g_eval_skip = atoi(val);
+		} else if (!strcasecmp(key, "chain_prefetch")) {
+			g_chain_prefetch = atoi(val);
 		} else if (!strcasecmp(key, "snes_sni_guard")) {
 			g_snes_sni_guard = atoi(val);
 		} else if (!strcasecmp(key, "smart_cleanup")) {
@@ -913,11 +923,13 @@ static int ra_load_credentials(void)
 	}
 
 	RA_LOG("Credentials loaded: user=%s", g_ra_user);
-	RA_LOG("Config: show_challenge_show=%d show_challenge_hide=%d show_progress=%d show_progress_name=%d show_leaderboards_updates=%d show_leaderboards_submission=%d leaderboards_enabled(deprecated)=%d hardcore=%d force_hardcore=%d stall_recovery=%d rtquery=%d recollect=%d smart_cache=%d smart_cleanup=%d justifier_test=%d n64_snapshot=%d gba_reset_ram=%d multiline_desc=%d list_desc_ticker=%d list_hotkey=%d popup_position=%s psx_blanking_sync=%d snes_sni_guard=%d debug=%d async_log=%d stall_log=%d",
+	RA_LOG("Config: show_challenge_show=%d show_challenge_hide=%d show_progress=%d show_progress_name=%d show_leaderboards_updates=%d show_leaderboards_submission=%d leaderboards_enabled(deprecated)=%d hardcore=%d force_hardcore=%d stall_recovery=%d rtquery=%d recollect=%d smart_cache=%d smart_cleanup=%d justifier_test=%d n64_snapshot=%d gba_reset_ram=%d multiline_desc=%d list_desc_ticker=%d list_hotkey=%d popup_position=%s psx_blanking_sync=%d chain_prefetch=%d eval_yield_us=%d eval_skip=%d snes_sni_guard=%d debug=%d async_log=%d stall_log=%d",
                 g_show_challenge_show_popup, g_show_challenge_hide_popup,
                 g_show_progress_popups, g_show_progress_name,
 		g_show_leaderboards_updates, g_show_leaderboards_submission, g_leaderboards_enabled,
-                g_hardcore, g_force_hardcore, g_stall_recovery, g_rtquery_enabled, g_recollect_interval, g_smart_cache, g_smart_cleanup, g_justifier_test, g_n64_snapshot, g_gba_reset_ram, g_multiline_desc, g_desc_ticker, g_list_hotkey, ra_popup_pos_name(g_popup_pos), g_psx_blanking_sync, g_snes_sni_guard, g_ra_debug, g_async_log, g_stall_log);
+                g_hardcore, g_force_hardcore, g_stall_recovery, g_rtquery_enabled, g_recollect_interval, g_smart_cache, g_smart_cleanup, g_justifier_test, g_n64_snapshot, g_gba_reset_ram, g_multiline_desc, g_desc_ticker, g_list_hotkey, ra_popup_pos_name(g_popup_pos), g_psx_blanking_sync, g_chain_prefetch, g_eval_yield_us, g_eval_skip, g_snes_sni_guard, g_ra_debug, g_async_log, g_stall_log);
+	if (g_eval_skip)
+		RA_LOG("WARNING: eval_skip=1 -- PSX achievements are NOT evaluated (debug A/B only, nothing can unlock)");
 	if (g_watch_count) {
 		char wl[RA_WATCH_MAX * 9 + 1];
 		int wp = 0;
@@ -2790,6 +2802,21 @@ int achievements_stall_recovery_enabled(void)
 int achievements_rtquery_enabled(void)
 {
 	return g_rtquery_enabled;
+}
+
+int achievements_chain_prefetch(void)
+{
+	return g_chain_prefetch;
+}
+
+int achievements_eval_skip(void)
+{
+	return g_eval_skip;
+}
+
+int achievements_eval_yield_us(void)
+{
+	return g_eval_yield_us;
 }
 
 int achievements_gba_reset_ram(void)

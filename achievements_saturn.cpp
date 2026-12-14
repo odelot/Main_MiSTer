@@ -196,7 +196,7 @@ static int saturn_poll(void *map, void *client, int game_loaded)
                 if (wcount) g_watch_init = 1;
         }
 
-        rc_client_do_frame(rc_client);
+        ra_do_frame_yield(rc_client);
 
         // Periodic logging every 5 seconds (300 frames at 60Hz)
         uint32_t milestone = g_saturn_state.game_frames / 300;
@@ -206,6 +206,7 @@ static int saturn_poll(void *map, void *client, int game_loaded)
                         + (now.tv_nsec - g_saturn_state.cache_time.tv_nsec) / 1e9;
                 double ms_per_cycle = (g_saturn_state.game_frames > 0) ?
                         (elapsed * 1000.0 / g_saturn_state.game_frames) : 0.0;
+                ra_eval_yield_log("SAT");
                 ra_log_write("POLL(SAT): game_frames=%u elapsed=%.1fs ms/cycle=%.1f\n",
                         g_saturn_state.game_frames, elapsed, ms_per_cycle);
         }

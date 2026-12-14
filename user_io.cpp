@@ -3154,6 +3154,344 @@ static int coldreset_req = 0;
 
 static uint32_t res_timer = 0;
 
+// Serve pending SD/CD block requests from the core (sd card emulation).
+// Split out of user_io_poll so the RA evaluation can also call it through
+// user_io_cd_service() while a long rc_client_do_frame is running.
+static void user_io_sd_poll()
+{
+	for (int i = 0; i < 4; i++)
+	{
+		int disk = -1;
+		int ack = 0;
+		int op = 0;
+		static uint8_t buffer[16][UIO_BUFFER_SIZE];
+		uint64_t lba = 0;
+		uint32_t blksz, blks, sz;
+
+		if (is_uneon() && i == 3)
+		{
+			x86_poll(1);
+			break;
+		}
+
+		uint16_t c = spi_uio_cmd_cont(UIO_GET_SDSTAT);
+		if (c & 0x8000)
+		{
+			disk = (c >> 2) & 0xF;
+			op = c & 3;
+			ack = disk << 8;
+			spi_w(0);
+			lba = spi_w(0);
+			lba = (lba & 0xFFFF) | (((uint32_t)spi_w(0)) << 16);
+			blks = ((c >> 9) & 0x3F) + 1;
+			if (disk == 1 && is_psx())
+				blksz = 2352;
+			else if (disk == 0 && is_cdi())
+				blksz = CDI_CDIC_BUFFER_SIZE;
+			else
+				blksz = 128 << ((c >> 6) & 7);
+
+			sz = blksz * blks;
+			if (sz > sizeof(buffer[0]))
+			{
+				blks = sizeof(buffer[0]) / blksz;
+				sz = blksz * blks;
+			}
+
+			//if (op) printf("c=%X, op=%d, blkpow=%d, sz=%d, lba=%llu, disk=%d\n", c, op, blkpow, sz, lba, disk);
+		}
+		else
+		{
+			c = spi_w(0);
+			if ((c & 0xf0) == 0x50 && (c & 0x3F03))
+			{
+				lba = spi_w(0);
+				lba = (lba & 0xFFFF) | (((uint32_t)spi_w(0)) << 16);
+
+				// check if core requests configuration
+				if ((c & 0xC) == 0xC)
+				{
+					printf("core requests SD config\n");
+					user_io_sd_set_config();
+				}
+
+				if (c & 0x0003)
+				{
+					disk = 0;
+					op = (c & 1) ? 1 : 2;
+				}
+				else if (c & 0x0900)
+				{
+					disk = 1;
+					op = (c & 0x100) ? 1 : 2;
+				}
+				else if (c & 0x1200)
+				{
+					disk = 2;
+					op = (c & 0x200) ? 1 : 2;
+				}
+				else if (c & 0x2400)
+				{
+					disk = 3;
+					op = (c & 0x400) ? 1 : 2;
+				}
+
+				ack = ((c & 4) ? 0 : ((disk + 1) << 8));
+			}
+
+			sz = 512;
+			blksz = 512;
+			blks = 1;
+		}
+		DisableIO();
+		if ( sd_type[disk] == SD_TYPE_A2)
+		{
+			//if (op) printf("A2 %x %llu on %d\n", op,lba, disk);
+			if (op == 2) a2_writeDSK(&sd_image[disk], lba, ack);
+			else if (op & 1) a2_readDSK(&sd_image[disk], lba, ack);
+			else break;
+		}
+		else if ( sd_type[disk] == SD_TYPE_IIGS)
+		{
+			if (op == 2) iigs_write(disk, &sd_image[disk], lba, ack);
+			else if (op & 1) iigs_read(disk, &sd_image[disk], lba, ack);
+			else break;
+		}
+		else if ((blks == G64_BLOCK_COUNT_1541+1 || blks == G64_BLOCK_COUNT_1571+1) && sd_type[disk]==SD_TYPE_C64)
+		{
+			if (op == 2) c64_writeGCR(disk, lba, blks-1);
+			else if (op & 1) c64_readGCR(disk, lba, blks-1);
+			else break;
+		}
+		else if (is_n64() && n64_process_save(use_save, op, lba, blksz, ack, buffer_lba[disk], buffer[disk], sizeof(*buffer), sz))
+		{
+			// Handled by N64 core logic.
+			// If n64_process_save returns false (e.g. use_save is off, or unsupported op),
+			// it will fall through to the generic handler below.
+		}
+		else if (op == 2)
+		{
+			//printf("SD WR %llu on %d\n", lba, disk);
+
+			if (use_save)
+			{
+				menu_process_save();
+				// Suspend RA evaluation: on cores that share the save
+				// port with the RA read path this transfer corrupts
+				// RA-visible save-RAM reads (see achievements_notify_save_io).
+				achievements_notify_save_io();
+			}
+
+			buffer_lba[disk] = -1;
+
+			// Fetch sector data from FPGA ...
+			EnableIO();
+			spi_w(UIO_SECTOR_WR | ack);
+			spi_block_read(buffer[disk], fio_size, sz);
+			DisableIO();
+
+			if (sd_image[disk].type == 2 && !lba)
+			{
+				//Create the file
+				if (FileOpenEx(&sd_image[disk], sd_image[disk].path, O_CREAT | O_RDWR | O_SYNC))
+				{
+					diskled_on();
+					if (FileWriteAdv(&sd_image[disk], buffer[disk], sz))
+					{
+						sd_image[disk].size = sz;
+					}
+				}
+				else
+				{
+					printf("Error in creating file: %s\n", sd_image[disk].path);
+				}
+			}
+			else
+			{
+				// ... and write it to disk
+				uint64_t size = sd_image[disk].size / blksz;
+				if (sz && lba <= size)
+				{
+					diskled_on();
+					if (FileSeek(&sd_image[disk], lba * blksz, SEEK_SET))
+					{
+						if (!sd_image_cangrow[disk])
+						{
+							__off64_t rem = sd_image[disk].size - sd_image[disk].offset;
+							sz = (rem >= sz) ? sz : (int)rem;
+						}
+
+						if (sz) FileWriteAdv(&sd_image[disk], buffer[disk], sz);
+					}
+				}
+			}
+		}
+		else if (op & 1)
+		{
+			// Save-slot reads (load backup / restore): same port-sharing
+			// corruption as writes. Strict disk check so CD-image reads on
+			// other slots never arm the guard.
+			if (use_save && (disk == 0 || (is_saturn() && disk == 1)))
+				achievements_notify_save_io();
+
+			uint32_t buf_n = sizeof(buffer[0]) / blksz;
+			if (is_psx() && blksz == 2352)
+			{
+				//returns 0 if the mounted disk is not a chd, otherwise returns the chd hunksize in bytes
+				unsigned int psx_blksz = psx_chd_hunksize();
+				if (psx_blksz && psx_blksz <= sizeof(buffer[0])) buf_n = psx_blksz / blksz;
+			}
+			else if (is_cdi() && blksz == CDI_CDIC_BUFFER_SIZE)
+			{
+				//returns 0 if the mounted disk is not a chd, otherwise returns the chd hunksize in bytes
+				unsigned int cdi_blksz = cdi_chd_hunksize();
+				if (cdi_blksz && cdi_blksz <= sizeof(buffer[0])) buf_n = cdi_blksz / blksz;
+			}
+			//printf("SD RD (%llu,%d) on %d, WIDE=%d\n", lba, blksz, disk, fio_size);
+
+			int done = 0;
+			uint32_t offset;
+
+			if ((buffer_lba[disk] == -1LLU) || lba < buffer_lba[disk] || (lba + blks - buffer_lba[disk]) > buf_n)
+			{
+				buffer_lba[disk] = -1;
+				if (blksz == 2352 && is_psx())
+				{
+					diskled_on();
+					RaProbeScope p(RA_PROBE_CD);
+					psx_read_cd(buffer[disk], lba, buf_n);
+					done = 1;
+					buffer_lba[disk] = lba;
+				}
+				else if (blksz == CDI_CDIC_BUFFER_SIZE && is_cdi())
+				{
+					diskled_on();
+					cdi_read_cd(buffer[disk], lba, buf_n);
+					done = 1;
+					buffer_lba[disk] = lba;
+				}
+				else if (sd_image[disk].size)
+				{
+					diskled_on();
+					if (FileSeek(&sd_image[disk], lba * blksz, SEEK_SET))
+					{
+						if (FileReadAdv(&sd_image[disk], buffer[disk], sizeof(buffer[disk])))
+						{
+							done = 1;
+							buffer_lba[disk] = lba;
+						}
+					}
+				}
+
+				//Even after error we have to provide the block to the core
+				//Give an empty block.
+				if (!done)
+				{
+					if (sd_image[disk].type == 2)
+					{
+						if (is_megacd())
+						{
+							mcd_fill_blanksave(buffer[disk], lba);
+						}
+						else if (is_pce())
+						{
+							memset(buffer[disk], 0, sizeof(buffer[disk]));
+							if (!lba)
+							{
+								memcpy(buffer[disk], "HUBM\x00\x88\x10\x80", 8);
+							}
+						}
+						else if (is_psx())
+						{
+							psx_fill_blanksave(buffer[disk], lba, blks);
+						}
+						else if (is_saturn())
+						{
+							saturn_fill_blanksave(buffer[disk], lba);
+						}
+						else if (is_3do())
+						{
+							p3do_fill_blanksave(buffer[disk], lba);
+						}
+						else
+						{
+							memset(buffer[disk], -1, sizeof(buffer[disk]));
+						}
+					}
+					else
+					{
+						memset(buffer[disk], 0, sizeof(buffer[disk]));
+					}
+				}
+
+				offset = 0;
+			}
+			else
+			{
+				offset = (lba - buffer_lba[disk]) * blksz;
+				done = 1;
+			}
+
+			// data is now stored in buffer. send it to fpga
+			EnableIO();
+			spi_w(UIO_SECTOR_RD | ack);
+			spi_block_write(buffer[disk] + offset, fio_size, sz);
+			DisableIO();
+
+			if (sd_image[disk].type == 2)
+			{
+				buffer_lba[disk] = -1;
+			}
+			else if (done && (lba + blks - buffer_lba[disk]) == buf_n)
+			{
+				diskled_on();
+				lba += blks;
+				if (blksz == 2352 && is_psx())
+				{
+					RaProbeScope p(RA_PROBE_CD);
+					psx_read_cd(buffer[disk], lba, buf_n);
+					buffer_lba[disk] = lba;
+				}
+				else if (blksz == CDI_CDIC_BUFFER_SIZE && is_cdi())
+				{
+					cdi_read_cd(buffer[disk], lba, buf_n);
+					buffer_lba[disk] = lba;
+				}
+				else if (FileSeek(&sd_image[disk], lba * blksz, SEEK_SET) &&
+					FileReadAdv(&sd_image[disk], buffer[disk], sizeof(buffer[disk])))
+				{
+					buffer_lba[disk] = lba;
+				}
+				else
+				{
+					memset(buffer[disk], 0, sizeof(buffer[disk]));
+					buffer_lba[disk] = -1;
+				}
+			}
+		}
+		else break;
+	}
+}
+
+// The CD part of user_io_poll -- block requests plus the CD-core poller --
+// callable between user_io_poll runs (RA eval yield, see ra_eval_yield.cpp).
+// The pollers are timer-paced (they expect to run every main-loop pass), so
+// an extra call only lets them act on time. Never re-entered.
+void user_io_cd_service()
+{
+	static int busy = 0;
+	if (busy) return;
+	if ((core_type != CORE_TYPE_8BIT) || is_menu() || is_minimig() || is_x86() || is_pcxt()) return;
+	busy = 1;
+	user_io_sd_poll();
+	if (is_megacd()) mcd_poll();
+	if (is_pce()) pcecd_poll();
+	if (is_saturn()) saturn_poll();
+	if (is_psx()) psx_poll();
+	if (is_neogeo_cd()) neocd_poll();
+	busy = 0;
+}
+
 void user_io_poll()
 {
 	#ifdef PROFILING
@@ -3223,318 +3561,7 @@ void user_io_poll()
 		if (is_snes() || is_sgb()) snes_poll();
 		mdplus_poll(); // MD+ CDDA poll
 
-		for (int i = 0; i < 4; i++)
-		{
-			int disk = -1;
-			int ack = 0;
-			int op = 0;
-			static uint8_t buffer[16][UIO_BUFFER_SIZE];
-			uint64_t lba = 0;
-			uint32_t blksz, blks, sz;
-
-			if (is_uneon() && i == 3)
-			{
-				x86_poll(1);
-				break;
-			}
-
-			uint16_t c = spi_uio_cmd_cont(UIO_GET_SDSTAT);
-			if (c & 0x8000)
-			{
-				disk = (c >> 2) & 0xF;
-				op = c & 3;
-				ack = disk << 8;
-				spi_w(0);
-				lba = spi_w(0);
-				lba = (lba & 0xFFFF) | (((uint32_t)spi_w(0)) << 16);
-				blks = ((c >> 9) & 0x3F) + 1;
-				if (disk == 1 && is_psx())
-					blksz = 2352;
-				else if (disk == 0 && is_cdi())
-					blksz = CDI_CDIC_BUFFER_SIZE;
-				else
-					blksz = 128 << ((c >> 6) & 7);
-
-				sz = blksz * blks;
-				if (sz > sizeof(buffer[0]))
-				{
-					blks = sizeof(buffer[0]) / blksz;
-					sz = blksz * blks;
-				}
-
-				//if (op) printf("c=%X, op=%d, blkpow=%d, sz=%d, lba=%llu, disk=%d\n", c, op, blkpow, sz, lba, disk);
-			}
-			else
-			{
-				c = spi_w(0);
-				if ((c & 0xf0) == 0x50 && (c & 0x3F03))
-				{
-					lba = spi_w(0);
-					lba = (lba & 0xFFFF) | (((uint32_t)spi_w(0)) << 16);
-
-					// check if core requests configuration
-					if ((c & 0xC) == 0xC)
-					{
-						printf("core requests SD config\n");
-						user_io_sd_set_config();
-					}
-
-					if (c & 0x0003)
-					{
-						disk = 0;
-						op = (c & 1) ? 1 : 2;
-					}
-					else if (c & 0x0900)
-					{
-						disk = 1;
-						op = (c & 0x100) ? 1 : 2;
-					}
-					else if (c & 0x1200)
-					{
-						disk = 2;
-						op = (c & 0x200) ? 1 : 2;
-					}
-					else if (c & 0x2400)
-					{
-						disk = 3;
-						op = (c & 0x400) ? 1 : 2;
-					}
-
-					ack = ((c & 4) ? 0 : ((disk + 1) << 8));
-				}
-
-				sz = 512;
-				blksz = 512;
-				blks = 1;
-			}
-			DisableIO();
-			if ( sd_type[disk] == SD_TYPE_A2)
-			{
-				//if (op) printf("A2 %x %llu on %d\n", op,lba, disk);
-				if (op == 2) a2_writeDSK(&sd_image[disk], lba, ack);
-				else if (op & 1) a2_readDSK(&sd_image[disk], lba, ack);
-				else break;
-			}
-			else if ( sd_type[disk] == SD_TYPE_IIGS)
-			{
-				if (op == 2) iigs_write(disk, &sd_image[disk], lba, ack);
-				else if (op & 1) iigs_read(disk, &sd_image[disk], lba, ack);
-				else break;
-			}
-			else if ((blks == G64_BLOCK_COUNT_1541+1 || blks == G64_BLOCK_COUNT_1571+1) && sd_type[disk]==SD_TYPE_C64)
-			{
-				if (op == 2) c64_writeGCR(disk, lba, blks-1);
-				else if (op & 1) c64_readGCR(disk, lba, blks-1);
-				else break;
-			}
-			else if (is_n64() && n64_process_save(use_save, op, lba, blksz, ack, buffer_lba[disk], buffer[disk], sizeof(*buffer), sz))
-			{
-				// Handled by N64 core logic.
-				// If n64_process_save returns false (e.g. use_save is off, or unsupported op),
-				// it will fall through to the generic handler below.
-			}
-			else if (op == 2)
-			{
-				//printf("SD WR %llu on %d\n", lba, disk);
-
-				if (use_save)
-				{
-					menu_process_save();
-					// Suspend RA evaluation: on cores that share the save
-					// port with the RA read path this transfer corrupts
-					// RA-visible save-RAM reads (see achievements_notify_save_io).
-					achievements_notify_save_io();
-				}
-
-				buffer_lba[disk] = -1;
-
-				// Fetch sector data from FPGA ...
-				EnableIO();
-				spi_w(UIO_SECTOR_WR | ack);
-				spi_block_read(buffer[disk], fio_size, sz);
-				DisableIO();
-
-				if (sd_image[disk].type == 2 && !lba)
-				{
-					//Create the file
-					if (FileOpenEx(&sd_image[disk], sd_image[disk].path, O_CREAT | O_RDWR | O_SYNC))
-					{
-						diskled_on();
-						if (FileWriteAdv(&sd_image[disk], buffer[disk], sz))
-						{
-							sd_image[disk].size = sz;
-						}
-					}
-					else
-					{
-						printf("Error in creating file: %s\n", sd_image[disk].path);
-					}
-				}
-				else
-				{
-					// ... and write it to disk
-					uint64_t size = sd_image[disk].size / blksz;
-					if (sz && lba <= size)
-					{
-						diskled_on();
-						if (FileSeek(&sd_image[disk], lba * blksz, SEEK_SET))
-						{
-							if (!sd_image_cangrow[disk])
-							{
-								__off64_t rem = sd_image[disk].size - sd_image[disk].offset;
-								sz = (rem >= sz) ? sz : (int)rem;
-							}
-
-							if (sz) FileWriteAdv(&sd_image[disk], buffer[disk], sz);
-						}
-					}
-				}
-			}
-			else if (op & 1)
-			{
-				// Save-slot reads (load backup / restore): same port-sharing
-				// corruption as writes. Strict disk check so CD-image reads on
-				// other slots never arm the guard.
-				if (use_save && (disk == 0 || (is_saturn() && disk == 1)))
-					achievements_notify_save_io();
-
-				uint32_t buf_n = sizeof(buffer[0]) / blksz;
-				if (is_psx() && blksz == 2352)
-				{
-					//returns 0 if the mounted disk is not a chd, otherwise returns the chd hunksize in bytes
-					unsigned int psx_blksz = psx_chd_hunksize();
-					if (psx_blksz && psx_blksz <= sizeof(buffer[0])) buf_n = psx_blksz / blksz;
-				}
-				else if (is_cdi() && blksz == CDI_CDIC_BUFFER_SIZE)
-				{
-					//returns 0 if the mounted disk is not a chd, otherwise returns the chd hunksize in bytes
-					unsigned int cdi_blksz = cdi_chd_hunksize();
-					if (cdi_blksz && cdi_blksz <= sizeof(buffer[0])) buf_n = cdi_blksz / blksz;
-				}
-				//printf("SD RD (%llu,%d) on %d, WIDE=%d\n", lba, blksz, disk, fio_size);
-
-				int done = 0;
-				uint32_t offset;
-
-				if ((buffer_lba[disk] == -1LLU) || lba < buffer_lba[disk] || (lba + blks - buffer_lba[disk]) > buf_n)
-				{
-					buffer_lba[disk] = -1;
-					if (blksz == 2352 && is_psx())
-					{
-						diskled_on();
-						RaProbeScope p(RA_PROBE_CD);
-						psx_read_cd(buffer[disk], lba, buf_n);
-						done = 1;
-						buffer_lba[disk] = lba;
-					}
-					else if (blksz == CDI_CDIC_BUFFER_SIZE && is_cdi())
-					{
-						diskled_on();
-						cdi_read_cd(buffer[disk], lba, buf_n);
-						done = 1;
-						buffer_lba[disk] = lba;
-					}
-					else if (sd_image[disk].size)
-					{
-						diskled_on();
-						if (FileSeek(&sd_image[disk], lba * blksz, SEEK_SET))
-						{
-							if (FileReadAdv(&sd_image[disk], buffer[disk], sizeof(buffer[disk])))
-							{
-								done = 1;
-								buffer_lba[disk] = lba;
-							}
-						}
-					}
-
-					//Even after error we have to provide the block to the core
-					//Give an empty block.
-					if (!done)
-					{
-						if (sd_image[disk].type == 2)
-						{
-							if (is_megacd())
-							{
-								mcd_fill_blanksave(buffer[disk], lba);
-							}
-							else if (is_pce())
-							{
-								memset(buffer[disk], 0, sizeof(buffer[disk]));
-								if (!lba)
-								{
-									memcpy(buffer[disk], "HUBM\x00\x88\x10\x80", 8);
-								}
-							}
-							else if (is_psx())
-							{
-								psx_fill_blanksave(buffer[disk], lba, blks);
-							}
-							else if (is_saturn())
-							{
-								saturn_fill_blanksave(buffer[disk], lba);
-							}
-							else if (is_3do())
-							{
-								p3do_fill_blanksave(buffer[disk], lba);
-							}
-							else
-							{
-								memset(buffer[disk], -1, sizeof(buffer[disk]));
-							}
-						}
-						else
-						{
-							memset(buffer[disk], 0, sizeof(buffer[disk]));
-						}
-					}
-
-					offset = 0;
-				}
-				else
-				{
-					offset = (lba - buffer_lba[disk]) * blksz;
-					done = 1;
-				}
-
-				// data is now stored in buffer. send it to fpga
-				EnableIO();
-				spi_w(UIO_SECTOR_RD | ack);
-				spi_block_write(buffer[disk] + offset, fio_size, sz);
-				DisableIO();
-
-				if (sd_image[disk].type == 2)
-				{
-					buffer_lba[disk] = -1;
-				}
-				else if (done && (lba + blks - buffer_lba[disk]) == buf_n)
-				{
-					diskled_on();
-					lba += blks;
-					if (blksz == 2352 && is_psx())
-					{
-						RaProbeScope p(RA_PROBE_CD);
-						psx_read_cd(buffer[disk], lba, buf_n);
-						buffer_lba[disk] = lba;
-					}
-					else if (blksz == CDI_CDIC_BUFFER_SIZE && is_cdi())
-					{
-						cdi_read_cd(buffer[disk], lba, buf_n);
-						buffer_lba[disk] = lba;
-					}
-					else if (FileSeek(&sd_image[disk], lba * blksz, SEEK_SET) &&
-						FileReadAdv(&sd_image[disk], buffer[disk], sizeof(buffer[disk])))
-					{
-						buffer_lba[disk] = lba;
-					}
-					else
-					{
-						memset(buffer[disk], 0, sizeof(buffer[disk]));
-						buffer_lba[disk] = -1;
-					}
-				}
-			}
-			else break;
-		}
+		user_io_sd_poll();
 	}
 
 	if (is_neogeo() && (!rtc_timer || CheckTimer(rtc_timer)))

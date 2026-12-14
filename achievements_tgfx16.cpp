@@ -155,7 +155,7 @@ if (ra_snes_addrlist_count() == 0 && !g_tgfx16_state.cache_ready) {
 rc_client_reset(rc_client);
 g_tgfx16_state.collecting = 1;
 ra_snes_addrlist_begin_collect();
-rc_client_do_frame(rc_client);
+ra_do_frame_yield(rc_client);
 g_tgfx16_state.collecting = 0;
 if (ra_snes_addrlist_end_collect(map))
 ra_log_write("TGFX16 SmartCache: Bootstrap done, %d addrs\n",
@@ -185,7 +185,7 @@ ra_frame_processed(resp_frame);
 
 // Skip frames whose VALCACHE ordering is unconfirmed (see helper).
 if (seladdr_frame_evaluable(map, "TGFX16"))
-	rc_client_do_frame(rc_client);
+	ra_do_frame_yield(rc_client);
 
 if (achievements_smart_cleanup_enabled()
 && (g_tgfx16_state.game_frames % 3600 == 0)
@@ -203,6 +203,7 @@ ra_snes_addrlist_flush_dynamic(map);
 uint32_t ms = g_tgfx16_state.game_frames / 300;
 if (ms > 0 && ms != g_tgfx16_state.poll_logged) {
 g_tgfx16_state.poll_logged = ms;
+ra_eval_yield_log("TGFX16");
 ra_log_write("POLL(TGFX16-SC): resp_frame=%u game_frames=%u addrs=%d dyn=%d\n",
 g_tgfx16_state.last_resp_frame, g_tgfx16_state.game_frames,
 ra_snes_addrlist_count(), ra_snes_addrlist_dyn_count());
@@ -219,7 +220,7 @@ if (ra_snes_addrlist_count() == 0 && !g_tgfx16_state.cache_ready) {
 rc_client_reset(rc_client);
 g_tgfx16_state.collecting = 1;
 ra_snes_addrlist_begin_collect();
-rc_client_do_frame(rc_client);
+ra_do_frame_yield(rc_client);
 g_tgfx16_state.collecting = 0;
 int changed = ra_snes_addrlist_end_collect(map);
 if (changed) {
@@ -271,7 +272,7 @@ g_tgfx16_state.collecting = 1;
 ra_snes_addrlist_begin_collect();
 }
 
-rc_client_do_frame(rc_client);
+ra_do_frame_yield(rc_client);
 
 if (re_collect) {
 g_tgfx16_state.collecting = 0;
@@ -297,6 +298,7 @@ double elapsed = (now.tv_sec - g_tgfx16_state.cache_time.tv_sec)
 + (now.tv_nsec - g_tgfx16_state.cache_time.tv_nsec) / 1e9;
 double ms_per_cycle = (g_tgfx16_state.game_frames > 0) ?
 (elapsed * 1000.0 / g_tgfx16_state.game_frames) : 0.0;
+ra_eval_yield_log("TGFX16");
 ra_log_write("POLL(TGFX16): resp_frame=%u game_frames=%u elapsed=%.1fs ms/cycle=%.1f addrs=%d\n",
 g_tgfx16_state.last_resp_frame, g_tgfx16_state.game_frames, elapsed, ms_per_cycle,
 ra_snes_addrlist_count());

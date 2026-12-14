@@ -6,6 +6,13 @@
 
 #ifdef HAS_RCHEEVOS
 #include "rc_client.h"
+
+// rc_client_do_frame for the CD cores (PSX, Saturn, MegaCD, PCE-CD, NeoGeo CD):
+// times it and serves the core's CD requests between triggers when it runs
+// long (retroachievements.cfg eval_yield_us; ra_eval_yield.cpp).
+void ra_do_frame_yield(rc_client_t* client);
+// Log "EVAL(<tag>)" with the window's do_frame time and yield stats, then clear.
+void ra_eval_yield_log(const char* tag);
 #endif
 
 // Common console state structure for Selective Address consoles
