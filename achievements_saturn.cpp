@@ -320,5 +320,5 @@ const console_handler_t g_console_saturn = {
         .detect_protocol  = saturn_detect_protocol,
         .console_id       = 39,  // RC_CONSOLE_SATURN
         .name             = "Saturn",
-        .hardcore_protected = 0
+        .hardcore_protected = 1
 };

@@ -18,13 +18,13 @@ This is a fork of the official [MiSTer Main binary](https://github.com/MiSTer-de
 | Gameboy / Gameboy Color | 4 / 6 | ✅ Supported | [odelot/Gameboy_MiSTer](https://github.com/odelot/Gameboy_MiSTer) |
 | Virtual Boy | 28 | ✅ Supported | [odelot/VirtualBoy_MiSTer](https://github.com/odelot/VirtualBoy_MiSTer) |
 | GBA (Game Boy Advance) | 5 | ✅ Supported | [odelot/GBA_MiSTer](https://github.com/odelot/GBA_MiSTer) |
-| Mega CD / Sega CD | 9 | HC wired, pending validation | [odelot/MegaCD_MiSTer](https://github.com/odelot/MegaCD_MiSTer) |
+| Mega CD / Sega CD | 9 | ✅ Supported | [odelot/MegaCD_MiSTer](https://github.com/odelot/MegaCD_MiSTer) |
 | TurboGrafx-16 / PC Engine (incl. CD) | 8 / 76 | HC wired, pending validation | [odelot/TurboGrafx16_MiSTer](https://github.com/odelot/TurboGrafx16_MiSTer) |
-| Sega 32X | 10 | HC wired, pending validation | [odelot/S32X_MiSTer](https://github.com/odelot/S32X_MiSTer) |
+| Sega 32X | 10 | ✅ Supported | [odelot/S32X_MiSTer](https://github.com/odelot/S32X_MiSTer) |
 | NeoGeo (MVS / AES / CD) | 27 / 56 | casual only | [odelot/NeoGeo_MiSTer](https://github.com/odelot/NeoGeo_MiSTer) |
 | Atari 2600 (via Atari7800 core) | 25 | casual only | [odelot/Atari7800_MiSTer](https://github.com/odelot/Atari7800_MiSTer) |
 | Atari 7800 (via Atari7800 core, `.a78`) | 51 | casual only | [odelot/Atari7800_MiSTer](https://github.com/odelot/Atari7800_MiSTer) |
-| Sega Saturn | 39 | casual only | [odelot/Saturn_MiSTer](https://github.com/odelot/Saturn_MiSTer) |
+| Sega Saturn | 39 | ✅ Supported | [odelot/Saturn_MiSTer](https://github.com/odelot/Saturn_MiSTer) |
 
 See [Hardcore Mode](#hardcore-mode) for what each status means.
 
@@ -138,9 +138,9 @@ Hardcore is only actually engaged on cores that enforce the restrictions **in ha
 
 | Status | Cores | Meaning |
 |--------|-------|---------|
-| ✅ **Supported** | NES, FDS, SNES, Genesis/MD, N64, PSX, GB/GBC, SMS/GG, Virtual Boy, GBA | FPGA guardrails validated; `hardcore=1` engages real hardcore (cheats disabled, restore-state blocked in hardware) |
-| **HC wired, pending validation** | MegaCD, TG16, 32X | The core RTL has the hardcore guardrails and Main maps the status bits, but the homologation checklist isn't complete - these cores still run casual unless you set `force_hardcore=1` (for testing at your own risk) |
-| - **casual only** | NeoGeo, Atari 2600/7800, Saturn | No hardcore bits wired (2600/7800/Saturn cores have no cheat engine / savestates to block; NeoGeo pending) |
+| ✅ **Supported** | NES, FDS, SNES, Genesis/MD, N64, PSX, GB/GBC, SMS/GG, Virtual Boy, GBA, MegaCD, 32X, Saturn | FPGA guardrails validated; `hardcore=1` engages real hardcore (cheats disabled, restore-state blocked in hardware) |
+| **HC wired, pending validation** | TG16 | The core RTL has the hardcore guardrails and Main maps the status bits, but the homologation checklist isn't complete - these cores still run casual unless you set `force_hardcore=1` (for testing at your own risk) |
+| - **casual only** | NeoGeo, Atari 2600/7800 | No hardcore bits wired (2600/7800 cores have no cheat engine / savestates to block; NeoGeo pending) |
 
 Per-core enforcement details (status bits written by Main):
 
@@ -149,7 +149,9 @@ Per-core enforcement details (status bits written by Main):
 - **Genesis / Mega Drive** - cheats disabled + save states disabled.
 - **N64** / **PSX** - dedicated hardcore signal + cheats OSD toggle forced off.
 - **SMS/GG, GB/GBC, Virtual Boy** - hardcore signal (status bit 63) + cheats forced off in the core.
-- **GBA, MegaCD, TG16, 32X** - equivalent bits are wired (hardcore signal + cheats off; GBA additionally gates underclock, rewind and fast-forward) pending hardware validation.
+- **GBA, MegaCD, 32X** - hardcore signal + cheats forced off (GBA additionally gates underclock, rewind and fast-forward).
+- **Saturn** - the core has no cheat engine and no savestates, so there is nothing to gate in hardware; hardcore is accepted as-is.
+- **TG16** - equivalent bits are wired (hardcore signal + cheats off) pending hardware validation.
 
 `force_hardcore=1` bypasses the per-core gate and requests hardcore everywhere - useful for validating a core, not recommended for regular play.
 
